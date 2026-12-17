@@ -56,7 +56,7 @@ class Campanha:
         return True
 
     def sacar(self, sender):
-        if (self.creator != sender) or (self.withdraw) or (not self.completed):
+        if (self.creator.lower() != sender.lower()) or (self.withdraw) or (not self.completed):
             return False
         self.withdraw = True
         voucher = structure_voucher(
@@ -206,6 +206,7 @@ def emitVoucher(voucher: dict):
 
 ##########################################################################################
 campanhas = Campanario()
+saldos = {}
 
 def handle_advance(data):
     logger.info(f"Recebido advance request: {data}")
@@ -215,66 +216,23 @@ def handle_advance(data):
 
     try:
         input_terminal = {}
-        if sender == ERC20_PORTAL:
-            portal_payload = payload_bytes[:72]
-            token, depositor, portal_amount = decode_packed(["address", "address", "uint256"], portal_payload)
-            extra_payload = payload_bytes[72:]
+        if sender.lower() == ERC20_PORTAL.lower():
+            token, depositor, amount = decode_packed(
+                ["address", "address", "uint256"], payload_bytes[:72])
+            token, depositor = str(token).lower(), str(depositor).lower()
+            logger.info(f"Deposito: token={token} depositor={depositor} amount={amount}")
 
-            if extra_payload:
-                input_terminal = json.loads(extra_payload.decode("utf-8"))
+            chave = (depositor, token)
+            saldos[chave] = saldos.get(chave, 0) + amount
 
-            if not input_terminal:
-                exec_layer_data = data.get("metadata", {}).get("exec_layer_data")
-
-                if exec_layer_data:
-                    exec_layer_hex = exec_layer_data[2:] if exec_layer_data.startswith("0x") else exec_layer_data
-                    input_terminal = json.loads(bytes.fromhex(exec_layer_hex).decode("utf-8"))
-            action = "2"
-
-            if str(action) == "2":
-                nome = str(input_terminal.get("name", input_terminal.get("nome", "")))
-                amount = int(input_terminal.get("amount", portal_amount))
-
-                campaign = campanhas.buscar_por_nome(nome)
-                if campaign is None:
-                    logger.warning("Campanha '%s' nao encontrada.", nome)
-                    return "reject"
-                confere = campaign.investir(amount,token)
-                if not confere:
-                    return "reject"
-
-                # AVISO DE INVESTIMENTO RECEBIDO
-                send_notice({
-                    "event": "InvestmentReceived",
-                    "campaign_name": campaign.name,
-                    "investor": depositor,
-                    "amount": amount,
-                    "total_received": campaign.receive
-                })
-
-
-                # VERIFICAR SE A META FOI ALCANÇADA
-                if campaign.completed:
-
-                    # NOTICE CONFIRMANDO SE META BATIDA
-                    logger.info("META BATIDA, ENVIANDO NOTICE")
-                    send_notice({
-                        "event": "GoalReached",
-                        "name": nome,
-                        "total_received": campaign.receive,
-                        "status": "Target reached successfully"})
-
-                    # VOUCHER PRO DONO DA CAMPANHA
-                    voucher = structure_voucher(
-                            function_signature="transfer(address,uint256)",
-                            destination=campaign.token_address,
-                            types=["address", "uint256"],
-                            values=[campaign.creator, campaign.receive])
-                    emitVoucher(voucher)
-
-                    campanhas.remover(campaign)
-
-                return "accept"
+            send_notice({
+                "event": "DepositReceived",
+                "depositor": depositor,
+                "token": token,
+                "amount": amount,
+                "balance": saldos[chave]
+            })
+            return "accept"
         else:
             input_terminal = json.loads(payload_bytes.decode("utf-8"))
             action = input_terminal.get("action")
@@ -284,7 +242,7 @@ def handle_advance(data):
                 data_final = input_terminal.get("data",0)            
                 goal = int(input_terminal.get("goal", 0))
                 nome = str(input_terminal.get("name"))
-                token_address = input_terminal.get("token", ALLOWED_ERC20)
+                token_address = str(input_terminal.get("token", ALLOWED_ERC20)).lower()
 
                 if goal <= 0:
                     raise ValueError("A meta da campanha deve ser maior que zero.")
@@ -301,7 +259,7 @@ def handle_advance(data):
                 logger.info("CAMPANHA CRIADA")
                 return "accept"
 
-            # Teste de investimento sem deposito
+            # INVESTIR
             elif str(action) == "2":
                 nome = str(input_terminal.get("name"))
                 amount = int(input_terminal.get("amount", 0))
@@ -311,8 +269,15 @@ def handle_advance(data):
                     logger.warning("Campanha '%s' nao encontrada.", nome)
                     return "reject"
 
+                chave = (sender.lower(), campaign.token_address.lower())
+                if saldos.get(chave, 0) < amount:
+                    logger.warning("Saldo insuficiente.")
+                    return "reject"
+
                 if not campaign.investir(amount, campaign.token_address):
                     return "reject"
+
+                saldos[chave] -= amount
 
                 send_notice({
                     "event": "InvestmentReceived",
@@ -323,7 +288,6 @@ def handle_advance(data):
                 })
 
                 if campaign.completed:
-                    logger.info("META BATIDA, ENVIANDO NOTICE")
                     send_notice({
                         "event": "GoalReached",
                         "name": campaign.name,
