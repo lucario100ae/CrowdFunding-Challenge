@@ -6,7 +6,7 @@ import binascii
 from datetime import datetime, date
 from eth_utils import function_signature_to_4byte_selector
 from eth_abi import encode
-from eth_abi import decode
+from eth_abi_ext import decode_packed
 
 logging.basicConfig(level="INFO")
 logger = logging.getLogger(__name__)
@@ -15,7 +15,7 @@ rollup_server = environ["ROLLUP_HTTP_SERVER_URL"]
 logger.info(f"HTTP rollup_server URL is {rollup_server}")
 
 ERC20_PORTAL = "0x9C21AE12590ca1E912f293b21C43D8c115456F91"
-ALLOWED_ERC20 = "0x123euNaoFacoIdeiaDoQueEuToFazendoAqui123" # Token hipotetico
+ALLOWED_ERC20 = "0x1111111111111111111111111111111111111111"  # Token hipotetico
 
 # ########################################################################
 # DEFININDO AS CLASSES CAMPANHA E CAMPANARIO (kkkkkkkk)
@@ -27,7 +27,9 @@ class Campanha:
         self.goal= goal
         self.receive = 0
         self.completed = False
+        self.withdraw = False
         self.token_address = token_address
+
 
     # 1. Investir na campanha
     def investir(self,amount:int,token_address):
@@ -43,11 +45,27 @@ class Campanha:
         if amount <= 0:
             logger.warning("O valor do investimento deve ser maior que zero.")
             return False
+
+        if date.today() > self.final_data:
+            logger.info("Prazo encerrado.")
+            return False
         
         self.receive += amount
         if self.receive >= self.goal:
             self.completed = True
         return True
+
+    def sacar(self, sender):
+        if (self.creator != sender) or (self.withdraw) or (not self.completed):
+            return False
+        self.withdraw = True
+        voucher = structure_voucher(
+            "transfer(address,uint256)",
+            self.token_address,
+            ["address", "uint256"],
+            [self.creator, self.receive],)
+        emitVoucher(voucher)
+        return True 
 
 
 class Campanario:
@@ -110,12 +128,16 @@ class Campanario:
         logger.info("Campanha '%s' criada com sucesso!", nome_campanha)
         return True
 
+    # 6. Remover campanha do Campanário
     def remover(self,campanha):
         try:
             self.campanhas.remove(campanha)
             return True
         except:
             return False
+
+
+
 
         
 
@@ -133,7 +155,7 @@ def hex_to_string(hexstr: str) -> str:
         return ""
     if hexstr.startswith("0x"):
         hexstr = hexstr[2:]
-    if hexstr == "":
+    if hexstr == "":  
         return ""
     try:
         return binascii.unhexlify(hexstr).decode("utf-8")
@@ -157,7 +179,7 @@ def send_notice(payload):
         logger.error("Error emitting notice: %s", error)
 
 
-def structure_voucher(function_signature, destination, types, values, value=0) -> dict:
+def structure_voucher(function_signature, destination, types, values) -> dict:
     selector = function_signature_to_4byte_selector(function_signature)
     encoded_args = encode(types, values)
     payload = "0x" + (selector + encoded_args).hex()
@@ -188,25 +210,35 @@ campanhas = Campanario()
 def handle_advance(data):
     logger.info(f"Recebido advance request: {data}")
     sender = data["metadata"]["msg_sender"]
-    payload_hex = data["payload"][2:]
+    payload_hex = data["payload"][2:] if data["payload"].startswith("0x") else data["payload"]
     payload_bytes = bytes.fromhex(payload_hex)
 
     try:
-        input_terminal = json.loads(payload_hex)
-        action = input_terminal.get("action")
+        input_terminal = {}
+        if sender == ERC20_PORTAL:
+            portal_payload = payload_bytes[:72]
+            token, depositor, portal_amount = decode_packed(["address", "address", "uint256"], portal_payload)
+            extra_payload = payload_bytes[72:]
 
+            if extra_payload:
+                input_terminal = json.loads(extra_payload.decode("utf-8"))
 
-        if sender == ERC20_PORTAL: # Confere se esta tratando de dinheiro >:D
-            
-            # INVESTIR EM UMA CAMPANHA
+            if not input_terminal:
+                exec_layer_data = data.get("metadata", {}).get("exec_layer_data")
+
+                if exec_layer_data:
+                    exec_layer_hex = exec_layer_data[2:] if exec_layer_data.startswith("0x") else exec_layer_data
+                    input_terminal = json.loads(bytes.fromhex(exec_layer_hex).decode("utf-8"))
+            action = "2"
+
             if str(action) == "2":
-                token, amount, = decode(["address", "address", "uint256"], payload_bytes)
- 
-                nome = int(input_terminal.get("nome"))
-                amount = int(input_terminal.get("amount", 0))
-
+                nome = str(input_terminal.get("name", input_terminal.get("nome", "")))
+                amount = int(input_terminal.get("amount", portal_amount))
 
                 campaign = campanhas.buscar_por_nome(nome)
+                if campaign is None:
+                    logger.warning("Campanha '%s' nao encontrada.", nome)
+                    return "reject"
                 confere = campaign.investir(amount,token)
                 if not confere:
                     return "reject"
@@ -215,7 +247,7 @@ def handle_advance(data):
                 send_notice({
                     "event": "InvestmentReceived",
                     "campaign_name": campaign.name,
-                    "investor": sender,
+                    "investor": depositor,
                     "amount": amount,
                     "total_received": campaign.receive
                 })
@@ -243,11 +275,10 @@ def handle_advance(data):
                     campanhas.remover(campaign)
 
                 return "accept"
-            
-            
-
-            
         else:
+            input_terminal = json.loads(payload_bytes.decode("utf-8"))
+            action = input_terminal.get("action")
+
             # CRIAR CAMPANHA
             if str(action) == "1":
                 data_final = input_terminal.get("data",0)            
@@ -258,7 +289,8 @@ def handle_advance(data):
                 if goal <= 0:
                     raise ValueError("A meta da campanha deve ser maior que zero.")
 
-                campanhas.criar_campanha(nome,sender,data_final,goal,token_address)
+                if not campanhas.criar_campanha(nome,sender,data_final,goal,token_address):
+                    return "reject"
 
 
                 notice_data = {"event": "CampaignCreated",
@@ -269,8 +301,45 @@ def handle_advance(data):
                 logger.info("CAMPANHA CRIADA")
                 return "accept"
 
+            # Teste de investimento sem deposito
+            elif str(action) == "2":
+                nome = str(input_terminal.get("name"))
+                amount = int(input_terminal.get("amount", 0))
+                campaign = campanhas.buscar_por_nome(nome)
 
-            # Açao diferente de criar campanha
+                if campaign is None:
+                    logger.warning("Campanha '%s' nao encontrada.", nome)
+                    return "reject"
+
+                if not campaign.investir(amount, campaign.token_address):
+                    return "reject"
+
+                send_notice({
+                    "event": "InvestmentReceived",
+                    "campaign_name": campaign.name,
+                    "investor": sender,
+                    "amount": amount,
+                    "total_received": campaign.receive
+                })
+
+                if campaign.completed:
+                    logger.info("META BATIDA, ENVIANDO NOTICE")
+                    send_notice({
+                        "event": "GoalReached",
+                        "name": campaign.name,
+                        "total_received": campaign.receive,
+                        "status": "Target reached successfully"})
+
+                return "accept"
+            
+            # Sacar
+            elif str(action) == "3":
+                nome = str(input_terminal.get("name"))
+                alvo = campanhas.buscar_por_nome(nome)
+                if (alvo != None) and (alvo.sacar(sender)):
+                    return "accept"
+                return "reject"
+
             else:
                 logger.error("Ação desconhecida.")
                 return "reject"
@@ -284,7 +353,20 @@ def handle_advance(data):
 def handle_inspect(data):
     # Permite consultar o estado das campanhas sem alterar o estado
     logger.info(f"Recebido inspect request: {data}")
-    payload_hex = "0x" + json.dumps(campanhas.listar_todas()).encode("utf-8").hex()
+    campanhas_data = [
+        {
+            "name": campanha.name,
+            "creator": campanha.creator,
+            "final_data": campanha.final_data.isoformat(),
+            "goal": campanha.goal,
+            "receive": campanha.receive,
+            "completed": campanha.completed,
+            "withdraw": campanha.withdraw,
+            "token_address": campanha.token_address,
+        }
+        for campanha in campanhas.listar_todas()
+    ]
+    payload_hex = "0x" + json.dumps(campanhas_data).encode("utf-8").hex()
     requests.post(rollup_server + "/report", json={"payload": payload_hex})
     return "accept"
 
